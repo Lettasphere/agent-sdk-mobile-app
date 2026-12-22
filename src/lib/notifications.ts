@@ -200,6 +200,7 @@ export async function resetServerDownstreamNotifications(
   const agentKeys = agentIds.map((id) => `letta.notif.agent.${id}`);
   const owned = new Set(ownedConversationIds);
   const convKeys = [...owned].map(CONV_KEY);
+  // Notification overrides never had a legacy per-conversation key format.
   const legacyConvKeys: string[] = [];
   const allKeys = (await AsyncStorage.getAllKeys()) ?? [];
   // Everything conversation-level that the caller could NOT attribute to this
