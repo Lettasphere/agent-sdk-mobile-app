@@ -9,6 +9,7 @@
     "android": "expo run:android",
     "lint": "expo lint",
     "typecheck": "tsc --noEmit",
+    "check": "bun run typecheck && bun run test",
     "test": "bun test src"
   },
   "dependencies": {

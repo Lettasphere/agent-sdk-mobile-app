@@ -65,7 +65,7 @@ import {
   resolvePermission,
   resetServerDownstreamPermissions,
 } from "../lib/permissions";
-import { listAgents } from "../lib/letta/api";
+import { listAgents, listConversations } from "../lib/letta/api";
 import { getSecret } from "../lib/profiles/profiles";
 import { useTheme } from "../theme/ThemeProvider";
 import { brandMark, radius, space } from "../theme/tokens";
@@ -570,8 +570,24 @@ export default function ProfileEditorScreen() {
                       try {
                         const secret = (await getSecret(existing.id)) ?? "";
                         const agents = await listAgents({ profile: existing, secret });
-                        await resetServerDownstreamNotifications(agents.map((a) => a.id));
-                        Alert.alert("Done", "All notification overrides for this connection cleared.");
+                        // Ownership is explicit (audit M01): only this connection's
+                        // agents and the conversations they list are touched;
+                        // overrides that cannot be attributed are kept and counted.
+                        const owned = (
+                          await Promise.all(
+                            agents.map((a) =>
+                              listConversations({ profile: existing, secret }, a.id, { limit: 100 }),
+                            ),
+                          )
+                        ).flat().map((c) => c.id);
+                        const result = await resetServerDownstreamNotifications(agents.map((a) => a.id), owned);
+                        Alert.alert(
+                          "Done",
+                          `Notification overrides cleared for this connection's agents and ${result.clearedConversationOverrides} loaded conversations.` +
+                            (result.keptUnattributedKeys
+                              ? ` ${result.keptUnattributedKeys} overrides that belong to other connections or an older format were kept.`
+                              : ""),
+                        );
                       } catch (e) {
                         Alert.alert("Couldn't reset", e instanceof Error ? e.message : undefined);
                       }
@@ -633,8 +649,24 @@ export default function ProfileEditorScreen() {
                       try {
                         const secret = (await getSecret(existing.id)) ?? "";
                         const agents = await listAgents({ profile: existing, secret });
-                        await resetServerDownstreamPermissions(agents.map((a) => a.id));
-                        Alert.alert("Done", "All permission overrides for this connection cleared.");
+                        // Ownership is explicit (audit M01): only this connection's
+                        // agents and the conversations they list are touched;
+                        // overrides that cannot be attributed are kept and counted.
+                        const owned = (
+                          await Promise.all(
+                            agents.map((a) =>
+                              listConversations({ profile: existing, secret }, a.id, { limit: 100 }),
+                            ),
+                          )
+                        ).flat().map((c) => c.id);
+                        const result = await resetServerDownstreamPermissions(agents.map((a) => a.id), owned);
+                        Alert.alert(
+                          "Done",
+                          `Permission overrides cleared for this connection's agents and ${result.clearedConversationOverrides} loaded conversations.` +
+                            (result.keptUnattributedKeys
+                              ? ` ${result.keptUnattributedKeys} overrides that belong to other connections or an older format were kept.`
+                              : ""),
+                        );
                       } catch (e) {
                         Alert.alert("Couldn't reset", e instanceof Error ? e.message : undefined);
                       }

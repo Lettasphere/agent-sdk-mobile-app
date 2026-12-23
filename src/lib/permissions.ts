@@ -246,22 +246,39 @@ export async function resetAgentDownstreamNotifications(conversationIds: string[
  * Reset all agent + conversation permission keys for a specific server.
  * Requires the agent list for this profile.
  */
+/**
+ * Clear the agent-level overrides for `agentIds` and the conversation-level
+ * overrides for the conversations the caller can attribute to THIS connection.
+ *
+ * Conversation keys carry no owner (`letta.perm.<conversationId>`), so the old
+ * global prefix scan wiped every other connection's overrides too (audit M01:
+ * resetting profile A flipped profile B's Strict -> Unrestricted at the storage
+ * level). The caller supplies the owned conversation ids; anything that cannot
+ * be attributed - other connections' overrides, older-format keys - is
+ * PRESERVED and counted so the UI can say what was kept.
+ */
 export async function resetServerDownstreamPermissions(
   agentIds: string[],
-): Promise<void> {
+  ownedConversationIds: readonly string[],
+): Promise<{ clearedConversationOverrides: number; keptUnattributedKeys: number }> {
   const agentKeys = agentIds.map((id) => `letta.perm.agent.${id}`);
-  // Also delete all conversation-level permission keys (can't distinguish by server).
-  const allKeys = await AsyncStorage.getAllKeys();
-  if (!allKeys) return;
-  const convKeys = allKeys.filter(
-    (k) => k.startsWith("letta.perm.") &&
+  const owned = new Set(ownedConversationIds);
+  const convKeys = [...owned].map(CONV_KEY);
+  const legacyConvKeys = [...owned].map(LEGACY_CONV_KEY);
+  const allKeys = (await AsyncStorage.getAllKeys()) ?? [];
+  // Everything conversation-level that the caller could NOT attribute to this
+  // connection is preserved on purpose: it may belong to another profile.
+  const unattributed = allKeys.filter(
+    (k) =>
+      k.startsWith("letta.perm.") &&
       !k.startsWith("letta.perm.agent.") &&
       !k.startsWith("letta.perm.server.") &&
-      k !== "letta.perm.appDefault",
-  );
-  // Include legacy keys
-  const legacyConvKeys = allKeys.filter((k) => k.startsWith("letta.permMode."));
+      k !== "letta.perm.appDefault" &&
+      !convKeys.includes(k)
+        || (k.startsWith("letta.permMode.") && !legacyConvKeys.includes(k)),
+  ).length;
   await AsyncStorage.multiRemove([...agentKeys, ...convKeys, ...legacyConvKeys]);
+  return { clearedConversationOverrides: convKeys.length, keptUnattributedKeys: unattributed };
 }
 
 /**
