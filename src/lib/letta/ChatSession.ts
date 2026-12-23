@@ -23,6 +23,7 @@ import { toImageContent, type Attachment } from "./attachments";
 import type { Profile } from "../profiles/profiles";
 import { getConversationModel, isAuthError, listConversationMessages, sdkClient } from "./api";
 import { emptyChat, type ApprovalRequest, type ChatSnapshot, type PermissionMode, type ToolStatus, type TranscriptItem } from "./model";
+import { abstainApproval, ownsActiveRun } from "./approvalOwnership";
 import { patch } from "./mockSession";
 import { contentToText, formatToolInput } from "./toolText";
 import { newestTextKey, projectRows, type ProjectionState } from "./transcriptProjection";
@@ -273,6 +274,15 @@ export class ChatSession {
     // and link itself to its tool row.
     context?: CanUseToolContext,
   ): Promise<{ behavior: "allow"; updatedPermissions?: unknown[] } | { behavior: "deny"; message: string }> {
+    // The cloud app-server delivers every approval request to EACH connection
+    // of the agent, so this hook also fires for runs other clients started.
+    // Observing is not consent: a request that arrives while no run of ours is
+    // active is another client's — abstain, never allow, never deny, and let
+    // the initiating client's own hook decide (an unanswered prompt here would
+    // deny it on timeout; allowing would authorize a stranger's tool call).
+    if (!ownsActiveRun(this.snapshot.run)) {
+      return abstainApproval(toolName, this.conversationId);
+    }
     const requestId = context?.requestId ?? this.id("approval");
     const request: ApprovalRequest = {
       requestId,
