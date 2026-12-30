@@ -3,16 +3,22 @@
  *
  * The cloud app-server delivers every approval request to each connection of
  * the agent, so this session's hook also fires for runs other clients started.
- * This session has no notion of other clients' runs — `snapshot.run` moves only
- * on its own sends and its own stream — so a run of ours being active is the
- * one honest ownership signal: a request that arrives while no run of ours is
- * active belongs to another client. For it we abstain: never resolve, show no
- * prompt, and leave the decision to the initiating client. Allow would
- * authorize a stranger's tool call; deny would hijack the run; an unanswered
- * prompt here would deny it on timeout.
+ * A session answers only for a run it owns — ownership is its OWN activity, the
+ * latch ChatSession sets at send and clears at settle — never the run gauge:
+ * the device is one per agent, so its isProcessing and pendingControlRequests
+ * move with OTHER clients' runs too. For a request this session does not own
+ * we abstain: never resolve, show no prompt, leave the decision to the
+ * initiating client. Allow would authorize a stranger's tool call; deny would
+ * hijack the run; an unanswered prompt here would deny it on timeout.
  */
-export function ownsActiveRun(snapshotRun: string): boolean {
-  return snapshotRun !== "idle";
+
+/** The run states that can only follow from this session's own activity. Any
+ * other vocabulary is not "ours" by default (no fail-open on unknown strings). */
+export const OWNED_RUN_STATES = ["running", "awaiting_approval", "aborting"] as const;
+export type OwnedRunState = (typeof OWNED_RUN_STATES)[number];
+
+export function isOwnedRunState(run: string): run is OwnedRunState {
+  return (OWNED_RUN_STATES as readonly string[]).includes(run);
 }
 
 export type ApprovalAnswer =
