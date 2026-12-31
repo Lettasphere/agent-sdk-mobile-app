@@ -55,5 +55,8 @@
     "eslint": "^9.36.0",
     "eslint-config-expo": "~57.0.0",
     "typescript": "~6.0.3"
+  },
+  "patchedDependencies": {
+    "@letta-ai/letta-agent-sdk@0.8.39": "patches/@letta-ai%2Fletta-agent-sdk@0.8.39.patch"
   }
 }
