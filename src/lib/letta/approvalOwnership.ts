@@ -9,17 +9,9 @@
  * move with OTHER clients' runs too. For a request this session does not own
  * we abstain: never resolve, show no prompt, leave the decision to the
  * initiating client. Allow would authorize a stranger's tool call; deny would
- * hijack the run; an unanswered prompt here would deny it on timeout.
+ * hijack the run. There is no server-side approval timeout: an abstain simply
+ * never answers, and the initiating client's own hook decides.
  */
-
-/** The run states that can only follow from this session's own activity. Any
- * other vocabulary is not "ours" by default (no fail-open on unknown strings). */
-export const OWNED_RUN_STATES = ["running", "awaiting_approval", "aborting"] as const;
-export type OwnedRunState = (typeof OWNED_RUN_STATES)[number];
-
-export function isOwnedRunState(run: string): run is OwnedRunState {
-  return (OWNED_RUN_STATES as readonly string[]).includes(run);
-}
 
 export type ApprovalAnswer =
   | { behavior: "allow"; updatedPermissions?: unknown[] }
