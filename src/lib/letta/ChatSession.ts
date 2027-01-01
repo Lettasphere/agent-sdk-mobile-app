@@ -23,6 +23,7 @@ import { toImageContent, type Attachment } from "./attachments";
 import type { Profile } from "../profiles/profiles";
 import { getConversationModel, isAuthError, listConversationMessages, sdkClient } from "./api";
 import { emptyChat, type ApprovalRequest, type ChatSnapshot, type PermissionMode, type ToolStatus, type TranscriptItem } from "./model";
+import { abstainApproval } from "./approvalOwnership";
 import { patch } from "./mockSession";
 import { contentToText, formatToolInput } from "./toolText";
 import { newestTextKey, projectRows, type ProjectionState } from "./transcriptProjection";
@@ -107,6 +108,35 @@ export class ChatSession {
   private localRows: { anchor: number; item: TranscriptItem }[] = [];
   /** otids of echoes still awaiting their persisted counterpart. */
   private echoOtids = new Set<string>();
+  /**
+   * Approval ownership (observing is not consent): true from the moment this
+   * session sends until its run settles — never set, and never cleared, by shared
+   * truth. The device is one per agent: its isProcessing is the AGENT's loop and
+   * its pendingControlRequests carry other clients' approvals, so a run gauge
+   * fed by the device can be moved by a foreign run (Uncia on #15: a phone that
+   * foregrounded mid-foreign-run read "running" and prompted for the foreign
+   * approval). Cleared by: send failure, abort with no session, stream death,
+   * close, and the device reporting idle with nothing pending (a clear-only
+   * decision — a foreign run can only make the device busy). Restored on a
+   * restart when the device reports pending requests, before the replay.
+   */
+  private approvalOwnershipLocal = false;
+  /** True once this app-lifetime has sent anything. The restart restore runs
+   *  only in a lifetime that never sent — a live session resuming in the
+   *  foreground must never re-arm the latch from shared truth (Uncia on #15). */
+  private everSent = false;
+  /** The latch was restored on a restart, not set by a send. It settles on a
+   *  device that reports idle with nothing pending — there is no result frame
+   *  to wait for, because a restored session has no activeTurn. */
+  private latchRestored = false;
+  /** The user interrupted a turn with items still queued: the server keeps them
+   *  paused (the SDK strips the flag), and they drain only on a user resume. */
+  private queuePausedByUser = false;
+  /** A result frame has arrived on our stream since our last send: our run has
+   * had every chance to end, so a device that now reports idle with nothing
+   * pending may settle it. Without this, an idle push in the instant between
+   * send and the loop starting would settle a run that has not begun. */
+  private ownResultSettled = false;
   /** Reasoning think time, keyed by accumulator row key. */
   private thinkStartedAt = new Map<string, number>();
   private thinkSeconds = new Map<string, number>();
@@ -205,7 +235,12 @@ export class ChatSession {
     if (attachments.length > 0) this.pendingAttachments.set(otid, attachments);
     // The turn starts when the user sends; loop_status and the device's own
     // status stay authoritative from here.
-    if (this.snapshot.run === "idle") this.commit(patch(this.snapshot, { run: "running" }));
+    const queued = this.snapshot.run !== "idle";
+    if (!queued) this.commit(patch(this.snapshot, { run: "running" }));
+    this.approvalOwnershipLocal = true;
+    this.latchRestored = false;
+    this.everSent = true;
+    this.ownResultSettled = false;
     try {
       // The SDK takes either a string or a multimodal content array; images
       // lead so the model reads them as context for the instruction.
@@ -221,6 +256,15 @@ export class ChatSession {
       // Fully handled here (no re-throw): the failed bubble + error row ARE
       // the error report, and composer call sites fire-and-forget.
       this.markEcho(otid, { failed: true });
+      // A failed follow-up leaves the active turn's ownership in place (only
+      // the follow-up is gone; the snapshot's queue reflects it on the next
+      // queue_update). A failed FIRST send leaves nothing of ours running: a
+      // latch left set would prompt the phone for the next EXTERNAL run's
+      // approval (Uncia on #121/#15).
+      if (!queued) {
+        this.approvalOwnershipLocal = false;
+        this.ownResultSettled = false;
+      }
       this.commit(
         this.appendError(
           patch(this.project(this.snapshot), { run: "idle" }),
@@ -273,6 +317,18 @@ export class ChatSession {
     // and link itself to its tool row.
     context?: CanUseToolContext,
   ): Promise<{ behavior: "allow"; updatedPermissions?: unknown[] } | { behavior: "deny"; message: string }> {
+    // The cloud app-server delivers every approval request to EACH connection
+    // of the agent, so this hook also fires for runs other clients started.
+    // Observing is not consent: a request that arrives while no run of ours is
+    // active is another client's — abstain, never allow, never deny, and let
+    // the initiating client's own hook decide (allowing would authorize a
+    // stranger's tool call; denying would hijack the run). There is no
+    // server-side approval timeout: an abstain simply never answers.
+    // Ownership is this session's own activity — the latch set at send — never
+    // the run gauge, which shared device state and the loop stream can move.
+    if (!this.approvalOwnershipLocal) {
+      return abstainApproval(toolName, this.conversationId);
+    }
     const requestId = context?.requestId ?? this.id("approval");
     const request: ApprovalRequest = {
       requestId,
@@ -471,6 +527,21 @@ export class ChatSession {
     // with the previous process) are surfaced read-only so the user at least
     // knows why the turn is stalled, and recoverPendingApprovals() re-delivers
     // them through canUseTool with fresh resolvers.
+    const settleOwnRun =
+      snapshot.run !== "aborting" &&
+      // A restored latch has no own result to wait for (a restored session has
+      // no activeTurn, so the SDK emits none); a sent run does.
+      (this.ownResultSettled || this.latchRestored) &&
+      // Our queued follow-ups are still waiting (the snapshot's queue is the
+      // server's own word, kept current by queue_update): the idle between our
+      // turns must not disown them. No separate counter — a second piece of
+      // state tracking the queue drifts from the queue (Uncia H/I on #15).
+      // Items paused by a user interrupt are not an in-flight run of ours and
+      // never drain on their own (Uncia H6).
+      (snapshot.queue.length === 0 || this.queuePausedByUser) &&
+      !status.isProcessing &&
+      pending.length === 0;
+    if (settleOwnRun) this.latchRestored = false;
     const answerable = snapshot.approvals.filter((a) => this.approvalResolvers.has(a.requestId));
     const orphans = pending
       .filter((p) => !answerable.some((a) => a.requestId === p.requestId))
@@ -484,6 +555,9 @@ export class ChatSession {
         unresolvable: true,
       }));
     const approvals = [...answerable, ...orphans];
+    // The device is the authority on "nothing is running on the agent": that settles our
+    // run. A side effect inside a projection, kept because both callers commit immediately.
+    if (settleOwnRun) this.approvalOwnershipLocal = false;
     return patch(snapshot, {
       device: {
         permissionMode: status.permissionMode as PermissionMode,
@@ -493,16 +567,16 @@ export class ChatSession {
         memoryDirectory: status.memoryDirectory,
       },
       approvals,
-      // Never downgrade a locally-known abort in flight; otherwise the device
-      // decides. An unanswered approval outranks "running" for the composer.
-      run:
-        snapshot.run === "aborting"
-          ? "aborting"
-          : approvals.length > 0
-            ? "awaiting_approval"
-            : status.isProcessing
-              ? "running"
-              : "idle",
+      // Never downgrade a locally-known abort in flight. Otherwise this path
+      // may only CLEAR: the device is one per agent, so isProcessing is the
+      // AGENT's loop and pendingControlRequests carry other clients' approvals —
+      // setting run from them let a phone that foregrounded mid-foreign-run read
+      // "running"/"awaiting_approval" and prompt for the foreign approval (Uncia
+      // on #15). When the device is idle with nothing pending, the agent has no
+      // run, ours included: that settles our run and is safe in the only
+      // direction that matters (a foreign run can only keep the device busy).
+      // Orphan cards stay read-only and no longer move run.
+      ...(settleOwnRun ? { run: "idle" as const } : {}),
     });
   }
 
@@ -557,6 +631,7 @@ export class ChatSession {
     // With no live session there is no server to confirm the abort, so
     // "aborting" could never retire — nothing runs client-side anyway.
     if (!this.session || this.sessionDead) {
+      this.approvalOwnershipLocal = false;
       this.commit(patch(this.snapshot, { run: "idle" }));
       return;
     }
@@ -575,6 +650,7 @@ export class ChatSession {
 
   close(): void {
     this.closed = true;
+    this.approvalOwnershipLocal = false;
     this.accumulator.reset();
     this.localRows = [];
     this.echoOtids.clear();
@@ -641,13 +717,35 @@ export class ChatSession {
       // re-delivers through canUseTool, resurfacing the ApprovalCard instead
       // of deadlocking the run. Best-effort: older servers lack the command,
       // and cloud sessions don't exist until the first send.
-      void this.session?.recoverPendingApprovals().catch(() => {});
-      // Reconcile run phase + pending approvals with the device: an in-memory
-      // "running" from before the resume is a guess, and a stale one freezes
-      // the composer on stop with no way back.
+      // A RESTARTED app — this app-lifetime has never sent — has no memory of its
+      // own run, and pendingControlRequests cannot say whose pending approvals
+      // these are (the SDK gap behind agents-chat-android#119 and this PR). Only
+      // then: read the device; if anything is pending, restore the ownership
+      // latch so our OWN replayed approval can prompt — otherwise it abstains
+      // and the run can never be answered. Bounded ambiguity: a phone restarted
+      // while a FOREIGN run has pending approvals prompts for them until the
+      // device reports idle — the restored latch settles on that idle, with no
+      // result frame to wait for. A live session that merely resumes in the
+      // foreground never takes this path: that was the resume door (Uncia on
+      // #15). A replay that fails releases the restored latch again.
+      // One status round-trip serves both the restore decision and the
+      // reconcile below.
       void this.session
         ?.getDeviceStatus()
-        .then((status) => {
+        .then(async (status) => {
+          if (!this.everSent && (status.pendingControlRequests ?? []).length > 0) {
+            this.approvalOwnershipLocal = true;
+            this.latchRestored = true;
+            try {
+              await this.session?.recoverPendingApprovals();
+            } catch {
+              this.approvalOwnershipLocal = false;
+              this.latchRestored = false;
+            }
+          }
+          // Reconcile run phase + pending approvals with the device: an in-memory
+          // "running" from before the resume is a guess, and a stale one freezes
+          // the composer on stop with no way back.
           if (!this.closed) this.commit(this.applyDeviceStatus(this.snapshot, status));
         })
         .catch(() => {});
@@ -738,6 +836,8 @@ export class ChatSession {
       this.interruptedKey = newestTextKey(this.accumulator.rows());
       const swept = this.project(this.drainStreamBuffer(this.snapshot));
       const detail = e instanceof Error && e.message ? e.message : "Stream ended unexpectedly.";
+      // The stream that carried our run died: nothing of ours is running.
+      this.approvalOwnershipLocal = false;
       this.commit(
         patch(isTransportError(detail) ? swept : this.appendError(swept, detail, true), {
           run: "idle",
@@ -925,6 +1025,10 @@ export class ChatSession {
         return this.absorb(snapshot, message);
 
       case "queue_update":
+        // Any queue change is the server's word on the queue: a user resume
+        // brings paused items back to life, so the paused-by-interrupt state
+        // ends here.
+        this.queuePausedByUser = false;
         return patch(snapshot, {
           queue: message.queue.map((item) => ({ id: item.id, text: contentToText(item.content) })),
         });
@@ -935,7 +1039,12 @@ export class ChatSession {
         // approval — not working; treating any non-"idle" string as running is
         // what used to make a freshly-opened chat show a phantom turn, since
         // opening one reports WAITING_ON_INPUT.
+        // loop_status reflects the AGENT's loop, and whether these frames fan
+        // out to every connection like approval requests do is not wire-proven.
+        // Let them move run only while this session owns a run; a foreign loop
+        // must never park ours or start one.
         const status = message.status.toUpperCase();
+        if (!this.approvalOwnershipLocal) return this.project(snapshot);
         if (status === "WAITING_ON_APPROVAL") {
           return this.project(patch(snapshot, { run: "awaiting_approval" }));
         }
@@ -948,11 +1057,22 @@ export class ChatSession {
       }
 
       case "result": {
+        // A result frame cannot be attributed to our run (the fan-out ambiguity
+        // again), so it never clears ownership itself; it only records that a
+        // run has ended on this socket, which lets a subsequent device-idle
+        // settle OUR run (see settleOwnRun).
+        if (this.approvalOwnershipLocal) this.ownResultSettled = true;
         // An aborted turn completes as a result with stopReason "interrupted"
         // and no settled assistant message, so the row it left behind is the
         // only place "Stopped" can be shown.
         const interrupted = !message.success || message.stopReason === "interrupted";
         this.interruptedKey = interrupted ? newestTextKey(this.accumulator.rows()) : null;
+        // A user interrupt pauses the remaining queue (the server keeps the
+        // items, marked paused — a flag the SDK strips before we see it). Those
+        // items will not drain without a user action, so they must not hold
+        // ownership open: the next foreign approval would prompt here (Uncia
+        // H6 on #15). Cleared again by any queue_update (a resume).
+        if (interrupted) this.queuePausedByUser = true;
         const idle = this.project(patch(snapshot, { run: "idle" }));
         if (message.success) return idle;
         // Transport-class failures (stream_closed et al) are NOT application
