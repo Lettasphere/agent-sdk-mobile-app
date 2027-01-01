@@ -129,9 +129,6 @@ export class ChatSession {
    *  device that reports idle with nothing pending — there is no result frame
    *  to wait for, because a restored session has no activeTurn. */
   private latchRestored = false;
-  /** Sends made while a run was active (queued server-side). Between our turns
-   *  the device reads idle; that idle must not disown the queued turn. */
-  private queuedOwnSends = 0;
   /** A result frame has arrived on our stream since our last send: our run has
    * had every chance to end, so a device that now reports idle with nothing
    * pending may settle it. Without this, an idle push in the instant between
@@ -237,7 +234,6 @@ export class ChatSession {
     // status stay authoritative from here.
     const queued = this.snapshot.run !== "idle";
     if (!queued) this.commit(patch(this.snapshot, { run: "running" }));
-    else this.queuedOwnSends += 1; // a follow-up while running: queued behind the active turn
     this.approvalOwnershipLocal = true;
     this.latchRestored = false;
     this.everSent = true;
@@ -257,12 +253,12 @@ export class ChatSession {
       // Fully handled here (no re-throw): the failed bubble + error row ARE
       // the error report, and composer call sites fire-and-forget.
       this.markEcho(otid, { failed: true });
-      if (queued) {
-        // The active turn is still ours; only the follow-up is gone.
-        this.queuedOwnSends = Math.max(0, this.queuedOwnSends - 1);
-      } else {
-        // Nothing of ours is running: a latch left set here would prompt the
-        // phone for the next EXTERNAL run's approval (Uncia on #121/#15).
+      // A failed follow-up leaves the active turn's ownership in place (only
+      // the follow-up is gone; the snapshot's queue reflects it on the next
+      // queue_update). A failed FIRST send leaves nothing of ours running: a
+      // latch left set would prompt the phone for the next EXTERNAL run's
+      // approval (Uncia on #121/#15).
+      if (!queued) {
         this.approvalOwnershipLocal = false;
         this.ownResultSettled = false;
       }
@@ -533,9 +529,11 @@ export class ChatSession {
       // A restored latch has no own result to wait for (a restored session has
       // no activeTurn, so the SDK emits none); a sent run does.
       (this.ownResultSettled || this.latchRestored) &&
-      // A queued follow-up of ours is about to start a turn: the idle between
-      // our two turns must not disown it.
-      this.queuedOwnSends === 0 &&
+      // Our queued follow-ups are still waiting (the snapshot's queue is the
+      // server's own word, kept current by queue_update): the idle between our
+      // turns must not disown them. No separate counter — a second piece of
+      // state tracking the queue drifts from the queue (Uncia H/I on #15).
+      snapshot.queue.length === 0 &&
       !status.isProcessing &&
       pending.length === 0;
     if (settleOwnRun) this.latchRestored = false;
@@ -1037,14 +1035,6 @@ export class ChatSession {
         // Let them move run only while this session owns a run; a foreign loop
         // must never park ours or start one.
         const status = message.status.toUpperCase();
-        // Our queued follow-up starting is our own turn beginning: re-arm
-        // ownership for it, so the idle between our two turns never disowns it
-        // (its approval would abstain, and the turn would hang).
-        if (this.queuedOwnSends > 0 && !status.startsWith("WAITING") && status !== "IDLE") {
-          this.queuedOwnSends -= 1;
-          this.approvalOwnershipLocal = true;
-          this.ownResultSettled = false;
-        }
         if (!this.approvalOwnershipLocal) return this.project(snapshot);
         if (status === "WAITING_ON_APPROVAL") {
           return this.project(patch(snapshot, { run: "awaiting_approval" }));
