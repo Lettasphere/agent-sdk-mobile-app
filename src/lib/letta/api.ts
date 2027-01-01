@@ -9,6 +9,7 @@
  * see letta-cloud#13382).
  */
 import { LettaAgentClient, createReactNativeWebSocketConstructor } from "@letta-ai/letta-agent-sdk/client";
+import type { Computer } from "@letta-ai/letta-agent-sdk/client";
 import type {
   UpdateConversationOptions,
   LettaAgent,
@@ -209,6 +210,39 @@ export async function pickCloudEnvironment(conn: Connection): Promise<{ connecti
   } catch {
     return undefined;
   }
+}
+
+// ── Computers (execution environments) ───────────────────────────────────
+
+export interface ComputerSummary {
+  /** Environment record id (the shared selector type's {id} form refers to this). */
+  id: string;
+  /** Stable identifier for the physical device across reconnects. */
+  deviceId: string;
+  /** Human-readable computer name. */
+  name: string;
+  /** Current online connection lease (null when offline). */
+  connectionId: string | null;
+  status: "online" | "offline";
+}
+
+function toComputerSummary(record: Computer): ComputerSummary {
+  return {
+    id: record.id,
+    deviceId: record.deviceId,
+    name: record.name,
+    connectionId: record.connectionId,
+    status: record.status,
+  };
+}
+
+/** The account's computers with their current leases — what an environment selector resolves against. */
+export async function listComputers(conn: Connection, opts: { onlineOnly?: boolean } = {}): Promise<ComputerSummary[]> {
+  if (conn.profile.type !== "cloud") return [];
+  const result = await sdkClient(conn).computers.list({
+    ...(opts.onlineOnly ? { onlineOnly: true } : {}),
+  });
+  return result.computers.map(toComputerSummary);
 }
 
 // ── Conversations ───────────────────────────────────────────────────────────

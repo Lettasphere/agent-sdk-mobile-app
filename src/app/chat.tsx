@@ -24,6 +24,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ApprovalCard } from "../components/chat/ApprovalCard";
 import { ConnectionBanner } from "../components/chat/Banner";
+import { EnvironmentSheet } from "../components/chat/EnvironmentSheet";
 import { ModelSheet } from "../components/chat/ModelSheet";
 import { QueueCapsule } from "../components/chat/QueueCapsule";
 import { QueueSheet } from "../components/chat/QueueSheet";
@@ -53,6 +54,8 @@ import {
   updateConversationModel,
   type ModelOption,
   type ReasoningEffort,
+  listComputers,
+  type ComputerSummary,
 } from "../lib/letta/api";
 import {
   emptyChat,
@@ -63,7 +66,8 @@ import {
 } from "../lib/letta/model";
 import { groupToolRuns, type TranscriptRowItem } from "../lib/letta/grouping";
 import { pickImages, type Attachment } from "../lib/letta/attachments";
-import { getSecret } from "../lib/profiles/profiles";
+import { getSecret, saveProfile } from "../lib/profiles/profiles";
+import { loadConversationEnv, saveConversationEnv, type ConversationEnv } from "../lib/conversationEnv";
 import { useProfiles } from "../lib/profiles/ProfilesContext";
 import { useTheme } from "../theme/ThemeProvider";
 import { motion, radius, space } from "../theme/tokens";
@@ -119,7 +123,7 @@ export default function ChatScreen() {
   const params = useLocalSearchParams<{ conversationId: string; agentId: string; agentName?: string; title?: string; autosend?: string }>();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  const { activeProfile } = useProfiles();
+  const { activeProfile, refresh: refreshProfiles } = useProfiles();
 
   const sessionRef = useRef<ChatSession | null>(null);
   const listRef = useRef<FlatList<TranscriptRowItem>>(null);
@@ -232,6 +236,16 @@ export default function ChatScreen() {
   const [modelError, setModelError] = useState<string | null>(null);
   const [approvalSubmitting, setApprovalSubmitting] = useState<"allow" | "deny" | undefined>();
 
+  // ── Environment (cloud profiles): which computer this conversation runs on ──
+  const envSheetRef = useRef<BottomSheetModal>(null);
+  const [computers, setComputers] = useState<ComputerSummary[]>([]);
+  const [envLoading, setEnvLoading] = useState(false);
+  const [envError, setEnvError] = useState<string | null>(null);
+  const [convEnv, setConvEnv] = useState<{ selector: ConversationEnv["selector"] }>({ selector: undefined });
+  // Bumped when the environment changes, so the session effect reopens the
+  // session under the new routing.
+  const [envNonce, setEnvNonce] = useState(0);
+
   // Tool detail sheet: track the id, not the item — the open sheet keeps
   // receiving live status/result updates from the snapshot.
   const toolSheetRef = useRef<BottomSheetModal>(null);
@@ -268,7 +282,10 @@ export default function ChatScreen() {
     void (async () => {
       try {
         const secret = (await getSecret(activeProfile.id)) ?? "";
-        const session = ChatSession.open({ profile: activeProfile, secret }, params.conversationId);
+        const env = await loadConversationEnv(params.conversationId);
+        if (cancelled) return;
+        setConvEnv({ selector: env.selector });
+        const session = ChatSession.open({ profile: activeProfile, secret }, params.conversationId, { selector: env.selector });
         if (cancelled) {
           session.close();
           return;
@@ -294,7 +311,7 @@ export default function ChatScreen() {
       opened?.close();
       sessionRef.current = null;
     };
-  }, [activeProfile, params.conversationId]);
+  }, [activeProfile, params.conversationId, envNonce]);
 
   // Load the current conversation model once hydration settles — on remote,
   // concurrent control-channel connections collide (single-slot app-server).
@@ -374,6 +391,72 @@ export default function ChatScreen() {
 
   const running = snapshot.run === "running" || snapshot.run === "awaiting_approval";
   const aborting = snapshot.run === "aborting";
+
+  const openEnvSheet = useCallback(async () => {
+    if (!activeProfile) return;
+    setEnvError(null);
+    envSheetRef.current?.present();
+    if (computers.length === 0 && activeProfile.type === "cloud") {
+      setEnvLoading(true);
+      try {
+        const secret = (await getSecret(activeProfile.id)) ?? "";
+        setComputers(await listComputers({ profile: activeProfile, secret }));
+      } catch {
+        setEnvError("Couldn't load environments.");
+      } finally {
+        setEnvLoading(false);
+      }
+    }
+  }, [activeProfile, computers.length]);
+
+  // Effective selector for THIS conversation: conversation override first,
+  // then the profile default. Drives the chip label and the sheet's selected row.
+  const effectiveSelector: ConversationEnv["selector"] =
+    convEnv.selector === undefined ? activeProfile?.computerSelector : convEnv.selector;
+  const envChipLabel =
+    effectiveSelector == null
+      ? null
+      : typeof effectiveSelector === "string"
+        ? effectiveSelector
+        : "name" in effectiveSelector && effectiveSelector.name
+          ? effectiveSelector.name
+          : "deviceId" in effectiveSelector
+            ? effectiveSelector.deviceId.slice(0, 8)
+            : "connectionId" in effectiveSelector
+              ? effectiveSelector.connectionId.slice(0, 8)
+              : "computer";
+  const selectEnvironment = useCallback(
+    async (connectionId: string | null, name: string | null, deviceId?: string, asDefault?: boolean) => {
+      if (!activeProfile) return false;
+      if (running) {
+        setEnvError("Wait for the current run to finish before changing the environment.");
+        return false;
+      }
+      // Store the DEVICE id (stable across remote restarts); the session resolves
+      // it to the current lease at attach time. PER-CONVERSATION, never the profile
+      // (the old profile write rerouted every other conversation on the account).
+      const selector = deviceId && connectionId ? { deviceId, connectionId, name: name ?? undefined } : null;
+      try {
+        await saveConversationEnv(params.conversationId, selector);
+      } catch {
+        setEnvError("Couldn't save the environment choice.");
+        return false;
+      }
+      setConvEnv({ selector });
+      setEnvNonce((n) => n + 1);
+      if (asDefault) {
+        try {
+          await saveProfile({ ...activeProfile, computerSelector: selector ?? undefined }, null);
+          await refreshProfiles();
+        } catch {
+          setEnvError("Couldn't save the default environment.");
+        }
+      }
+      return true;
+    },
+    [activeProfile, params.conversationId, running, refreshProfiles],
+  );
+
 
   // Send ↔ stop morph.
   const morph = useSharedValue(0);
@@ -665,6 +748,18 @@ export default function ChatScreen() {
                 {!modelSaving && effort ? ` · ${effort}` : ""}
               </Text>
             </Touchable>
+            {activeProfile?.type === "cloud" ? (
+              <Touchable
+                accessibilityRole="button"
+                accessibilityLabel={`Environment: ${envChipLabel ?? "Cloud Sandbox"}. Change environment`}
+                onPress={() => void openEnvSheet()}
+                style={styles.modelChip}
+              >
+                <Text role="sub" ink={2} mono numberOfLines={1}>
+                  {envChipLabel ?? "cloud"}
+                </Text>
+              </Touchable>
+            ) : null}
             {snapshot.device ? (
               <Touchable
                 accessibilityRole="button"
@@ -785,6 +880,25 @@ export default function ChatScreen() {
         onSelect={(handle, nextEffort) => void selectModel(handle, nextEffort)}
         error={modelError}
       />
+      {activeProfile?.type === "cloud" ? (
+        <EnvironmentSheet
+          ref={envSheetRef}
+          computers={computers}
+          selectedConnectionId={
+            effectiveSelector && typeof effectiveSelector === "object" && "connectionId" in effectiveSelector
+              ? effectiveSelector.connectionId
+              : null
+          }
+          selectedDeviceId={
+            effectiveSelector && typeof effectiveSelector === "object" && "deviceId" in effectiveSelector
+              ? effectiveSelector.deviceId
+              : null
+          }
+          onSelect={selectEnvironment}
+          loading={envLoading}
+          error={envError}
+        />
+      ) : null}
     </Screen>
   );
 }
