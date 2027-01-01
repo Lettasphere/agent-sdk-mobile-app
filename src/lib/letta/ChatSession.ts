@@ -129,6 +129,9 @@ export class ChatSession {
    *  device that reports idle with nothing pending — there is no result frame
    *  to wait for, because a restored session has no activeTurn. */
   private latchRestored = false;
+  /** The user interrupted a turn with items still queued: the server keeps them
+   *  paused (the SDK strips the flag), and they drain only on a user resume. */
+  private queuePausedByUser = false;
   /** A result frame has arrived on our stream since our last send: our run has
    * had every chance to end, so a device that now reports idle with nothing
    * pending may settle it. Without this, an idle push in the instant between
@@ -533,7 +536,9 @@ export class ChatSession {
       // server's own word, kept current by queue_update): the idle between our
       // turns must not disown them. No separate counter — a second piece of
       // state tracking the queue drifts from the queue (Uncia H/I on #15).
-      snapshot.queue.length === 0 &&
+      // Items paused by a user interrupt are not an in-flight run of ours and
+      // never drain on their own (Uncia H6).
+      (snapshot.queue.length === 0 || this.queuePausedByUser) &&
       !status.isProcessing &&
       pending.length === 0;
     if (settleOwnRun) this.latchRestored = false;
@@ -1020,6 +1025,10 @@ export class ChatSession {
         return this.absorb(snapshot, message);
 
       case "queue_update":
+        // Any queue change is the server's word on the queue: a user resume
+        // brings paused items back to life, so the paused-by-interrupt state
+        // ends here.
+        this.queuePausedByUser = false;
         return patch(snapshot, {
           queue: message.queue.map((item) => ({ id: item.id, text: contentToText(item.content) })),
         });
@@ -1058,6 +1067,12 @@ export class ChatSession {
         // only place "Stopped" can be shown.
         const interrupted = !message.success || message.stopReason === "interrupted";
         this.interruptedKey = interrupted ? newestTextKey(this.accumulator.rows()) : null;
+        // A user interrupt pauses the remaining queue (the server keeps the
+        // items, marked paused — a flag the SDK strips before we see it). Those
+        // items will not drain without a user action, so they must not hold
+        // ownership open: the next foreign approval would prompt here (Uncia
+        // H6 on #15). Cleared again by any queue_update (a resume).
+        if (interrupted) this.queuePausedByUser = true;
         const idle = this.project(patch(snapshot, { run: "idle" }));
         if (message.success) return idle;
         // Transport-class failures (stream_closed et al) are NOT application
