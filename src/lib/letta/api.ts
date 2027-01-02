@@ -10,6 +10,7 @@
  */
 import { LettaAgentClient, createReactNativeWebSocketConstructor } from "@letta-ai/letta-agent-sdk/client";
 import type {
+  Computer,
   UpdateConversationOptions,
   LettaAgent,
   LettaCodeModelEntry,
@@ -209,6 +210,51 @@ export async function pickCloudEnvironment(conn: Connection): Promise<{ connecti
   } catch {
     return undefined;
   }
+}
+
+// ── Computers (execution environments) ───────────────────────────────────
+
+export interface ComputerSummary {
+  /** Environment record id (the shared selector type's {id} form refers to this). */
+  id: string;
+  /** Stable identifier for the physical device across reconnects. */
+  deviceId: string;
+  /** Human-readable computer name. */
+  name: string;
+  /** Current online connection lease (null when offline). */
+  connectionId: string | null;
+  status: "online" | "offline";
+}
+
+function toComputerSummary(record: Computer): ComputerSummary {
+  return {
+    id: record.id,
+    deviceId: record.deviceId,
+    name: record.name,
+    connectionId: record.connectionId,
+    status: record.status,
+  };
+}
+
+/** The account's computers with their current leases — what an environment selector resolves against.
+ *  Pages through the whole listing (the SDK's `after` is the last record id), so an
+ *  account with more than one page of computers is not silently truncated. */
+export async function listComputers(conn: Connection, opts: { onlineOnly?: boolean } = {}): Promise<ComputerSummary[]> {
+  if (conn.profile.type !== "cloud") return [];
+  const client = sdkClient(conn);
+  const summary: ComputerSummary[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const result = await client.computers.list({
+      limit: 100,
+      ...(after ? { after } : {}),
+      ...(opts.onlineOnly ? { onlineOnly: true } : {}),
+    });
+    summary.push(...result.computers.map(toComputerSummary));
+    if (!result.hasNextPage || result.computers.length === 0) break;
+    after = result.computers[result.computers.length - 1]!.id;
+  }
+  return summary;
 }
 
 // ── Conversations ───────────────────────────────────────────────────────────

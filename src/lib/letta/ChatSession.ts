@@ -18,10 +18,12 @@ import type {
   SessionDeviceStatus,
 } from "@letta-ai/letta-agent-sdk/client";
 import { createTranscriptAccumulator } from "@letta-ai/letta-agent-sdk/client";
+import type { ComputerSelectorField } from "@angus/letta-client-core";
+import { describeSelector, resolveEnvironmentSelector } from "./environmentSelector";
 
 import { toImageContent, type Attachment } from "./attachments";
 import type { Profile } from "../profiles/profiles";
-import { getConversationModel, isAuthError, listConversationMessages, sdkClient } from "./api";
+import { getConversationModel, isAuthError, listComputers, listConversationMessages, sdkClient, type ComputerSummary } from "./api";
 import { emptyChat, type ApprovalRequest, type ChatSnapshot, type PermissionMode, type ToolStatus, type TranscriptItem } from "./model";
 import { patch } from "./mockSession";
 import { contentToText, formatToolInput } from "./toolText";
@@ -89,8 +91,18 @@ export class ChatSession {
   private snapshot: ChatSnapshot;
   private listeners = new Set<SnapshotListener>();
   private closed = false;
+  /** Per-conversation environment override: undefined inherits the profile's
+   *  computerSelector, null forces the cloud sandbox, a selector routes to that computer. */
+  private envOverride: { selector: ComputerSelectorField | null | undefined } = { selector: undefined };
   /** Set when the stream errored terminally; reconnect() replaces the session. */
   private sessionDead = false;
+  /** The in-flight session open, shared by every concurrent caller
+   *  (single-flight): two callers must never open two sessions. */
+  private opening: Promise<LettaCodeSession> | null = null;
+  /** Bumped when Stop lands while a send is still waiting on the open — that
+   *  send must not reach the wire when the open completes. Generation counter
+   *  so a later, separate send is unaffected. */
+  private abortGeneration = 0;
   /**
    * Row identity, delta accumulation, replay suppression and backfill merging
    * all belong to the SDK's accumulator (letta-agent-sdk#274). What stays here
@@ -142,23 +154,80 @@ export class ChatSession {
    * a cloud session provisions a sandbox, which is too heavy to pay for just
    * reading a conversation (see SDK-FEEDBACK.md #3).
    */
-  static open(conn: { profile: Profile; secret: string }, conversationId: string): ChatSession {
+  static open(
+    conn: { profile: Profile; secret: string },
+    conversationId: string,
+    envOverride?: { selector: ComputerSelectorField | null | undefined },
+  ): ChatSession {
     const chat = new ChatSession(conn, conversationId);
+    if (envOverride) chat.envOverride = envOverride;
     void chat.hydrate();
     return chat;
   }
 
-  /** Create the SDK session on demand and start consuming its stream. */
-  private ensureSession(): LettaCodeSession {
-    if (this.session) return this.session;
+  /**
+   * The SDK session, opened on demand. Single-flight: concurrent callers share
+   * one open (two sends before the environment list resolves, a setModel or
+   * setPermissionMode beside a send) — one listComputers, one resumeSession,
+   * one consume() loop. A closed ChatSession never opens.
+   */
+  private ensureSession(): Promise<LettaCodeSession> {
+    if (this.session) return Promise.resolve(this.session);
+    if (this.opening) return this.opening;
+    const opening = this.openSession();
+    this.opening = opening;
+    const clear = () => {
+      if (this.opening === opening) this.opening = null;
+    };
+    void opening.then(clear, clear);
+    return opening;
+  }
+
+  private async openSession(): Promise<LettaCodeSession> {
+    if (this.closed) throw new Error("Chat session closed.");
     const client = sdkClient(this.conn);
-    // Cloud sessions execute in an SDK-managed sandbox (the SDK default).
-    // TODO(sdk) BUG: routing to an online environment via
-    // resumeSession(id, { environment }) fails against production — cloud-api
-    // closes the status socket with 1013 "Listener connection unavailable"
-    // when the SDK sends runtime_start, even with the listener online (see
-    // SDK-FEEDBACK.md). Re-enable pickCloudEnvironment() once fixed.
+    // Route to a computer when the conversation (or the profile) names one.
+    // The old note here — that routing via resumeSession fails against
+    // production with 1013 — dated from the `{ environment }` option; the SDK's
+    // `{ computer: { connectionId } }` form routes to an online computer
+    // (Agents Chat Android has shipped it, and the 1 Jan SDK matrix executed
+    // turns on a registered computer under 0.8.32 and 0.8.128). Without a
+    // selector the SDK provisions a managed sandbox — which this
+    // organisation forbids, so an unresolvable selector fails loudly here
+    // instead of silently routing tools into the wrong place.
+    const raw = this.envOverride.selector === undefined ? this.conn.profile.computerSelector : this.envOverride.selector;
+    let computer: { connectionId: string } | undefined;
+    if (raw != null) {
+      let computers: ComputerSummary[] | null;
+      try {
+        computers = await listComputers({ profile: this.conn.profile, secret: this.conn.secret });
+      } catch {
+        computers = null;
+      }
+      if (computers === null) {
+        // The lookup itself failed: only a stored lease can stand in for the list.
+        const storedLease =
+          typeof raw === "object" && "connectionId" in raw && typeof raw.connectionId === "string" && raw.connectionId
+            ? raw.connectionId
+            : undefined;
+        if (!storedLease) {
+          throw new Error(
+            `Couldn't reach the environment list to resolve ${describeSelector(raw)}. Check your connection, or pick another environment.`,
+          );
+        }
+        computer = { connectionId: storedLease };
+      } else {
+        const resolved = resolveEnvironmentSelector(raw, computers);
+        if (resolved.kind === "unavailable") throw new Error(resolved.detail);
+        if (resolved.kind === "computer") computer = { connectionId: resolved.connectionId };
+      }
+    }
+    // close() may have landed while the environment list was in flight:
+    // opening now would leak a socket and let the awaiting send fire on a
+    // closed screen. Refuse instead — send() turns this into a failed echo.
+    if (this.closed) throw new Error("Chat session closed.");
     this.session = client.resumeSession(this.conversationId, {
+      ...(computer ? { computer } : {}),
       // Tool approvals surface as an ApprovalRequest in the snapshot; the
       // ApprovalCard resolves it via resolveApproval(). The run stays in
       // awaiting_approval until the user decides.
@@ -206,10 +275,37 @@ export class ChatSession {
     // The turn starts when the user sends; loop_status and the device's own
     // status stay authoritative from here.
     if (this.snapshot.run === "idle") this.commit(patch(this.snapshot, { run: "running" }));
+    // Captured BEFORE the open is awaited: if Stop lands while the session is
+    // still opening (the environment-list round trip on a routed conversation),
+    // abort() bumps the generation and this send must not reach the wire when
+    // the open completes.
+    const abortGeneration = this.abortGeneration;
     try {
+      const session = await this.ensureSession();
+      if (this.closed) return;
+      if (this.abortGeneration !== abortGeneration) {
+        // Stopped mid-open: the UI already went idle and nothing ran on the
+        // computer. Show the bubble as not sent (tap to retry is honest and
+        // recoverable) rather than pretending it went out.
+        // Keep the pending attachment record: retrySend rebuilds the bubble's
+        // images from it (dropping it here sent the text only on Retry).
+        // Success clears the map at the end of send(); retrySend clears its
+        // own entry. pending:false matches the error path so the bubble is
+        // not left dimmed at 0.6 opacity.
+        this.markEcho(otid, { failed: true, pending: false });
+        // Only go idle if nothing else is pending: a Stop followed at once by
+        // a fresh send leaves that send awaiting the same open with its echo
+        // pending, and its running state must not be clobbered.
+        const projected = this.project(this.snapshot);
+        const anotherPending = projected.transcript.some(
+          (t) => t.kind === "user" && t.pending === true,
+        );
+        this.commit(anotherPending ? projected : patch(projected, { run: "idle" }));
+        return;
+      }
       // The SDK takes either a string or a multimodal content array; images
       // lead so the model reads them as context for the instruction.
-      await this.ensureSession().send(
+      await session.send(
         attachments.length > 0
           ? [...toImageContent(attachments), ...(text ? [{ type: "text" as const, text }] : [])]
           : text,
@@ -220,7 +316,10 @@ export class ChatSession {
       // failed and surface the reason — never leave a silently-pending bubble.
       // Fully handled here (no re-throw): the failed bubble + error row ARE
       // the error report, and composer call sites fire-and-forget.
-      this.markEcho(otid, { failed: true });
+      // The closed screen gets no error row: the session is torn down and
+      // commit() would only publish activity for a dead screen.
+      if (this.closed) return;
+      this.markEcho(otid, { failed: true, pending: false });
       this.commit(
         this.appendError(
           patch(this.project(this.snapshot), { run: "idle" }),
@@ -428,7 +527,7 @@ export class ChatSession {
 
   /** Change the conversation model/effort through the session (first-class SDK API). */
   async setModel(model: string, reasoningEffort?: string): Promise<void> {
-    await this.ensureSession().updateModel({
+    await (await this.ensureSession()).updateModel({
       modelHandle: model,
       ...(reasoningEffort ? { reasoningEffort: reasoningEffort as never } : {}),
     });
@@ -436,7 +535,7 @@ export class ChatSession {
 
   /** Change the runtime permission mode (SDK 0.3.0 #208 write, 0.3.1 #212 read). */
   async setPermissionMode(mode: PermissionMode): Promise<void> {
-    await this.ensureSession().changeDeviceState({ permissionMode: mode });
+    await (await this.ensureSession()).changeDeviceState({ permissionMode: mode });
     // The authoritative value lands via the next device-status update; show
     // the pending value immediately so the sheet feels responsive.
     this.commit(
@@ -557,6 +656,10 @@ export class ChatSession {
     // With no live session there is no server to confirm the abort, so
     // "aborting" could never retire — nothing runs client-side anyway.
     if (!this.session || this.sessionDead) {
+      // A send may be waiting on the session open (the environment-list round
+      // trip): Stop must reach it, or the message fires on a computer after
+      // the UI already said idle. Cancel every send still in that window.
+      this.abortGeneration++;
       this.commit(patch(this.snapshot, { run: "idle" }));
       return;
     }
@@ -586,6 +689,9 @@ export class ChatSession {
     }
     this.pendingStream = [];
     this.session?.close();
+    // An open still in flight must not outlive this instance: openSession()
+    // re-checks `closed` after its awaits (synchronously before resumeSession)
+    // and throws instead, so nothing is created, consumed or watched here.
     this.listeners.clear();
   }
 
@@ -698,7 +804,7 @@ export class ChatSession {
     // the first paint stays cheap and older pages arrive on scroll.
     const limit = 50;
     if (this.conn.profile.type === "remote") {
-      const result = await this.ensureSession().listMessages({ limit, ...(before ? { before } : {}) });
+      const result = await (await this.ensureSession()).listMessages({ limit, ...(before ? { before } : {}) });
       const messages = result.messages.slice().reverse();
       const oldestId = (messages[0] as { id?: string } | undefined)?.id ?? null;
       const full = result.messages.length >= limit;
