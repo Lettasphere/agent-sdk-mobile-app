@@ -287,9 +287,20 @@ export class ChatSession {
         // Stopped mid-open: the UI already went idle and nothing ran on the
         // computer. Show the bubble as not sent (tap to retry is honest and
         // recoverable) rather than pretending it went out.
-        this.pendingAttachments.delete(otid);
-        this.markEcho(otid, { failed: true });
-        this.commit(patch(this.project(this.snapshot), { run: "idle" }));
+        // Keep the pending attachment record: retrySend rebuilds the bubble's
+        // images from it (dropping it here sent the text only on Retry).
+        // Success clears the map at the end of send(); retrySend clears its
+        // own entry. pending:false matches the error path so the bubble is
+        // not left dimmed at 0.6 opacity.
+        this.markEcho(otid, { failed: true, pending: false });
+        // Only go idle if nothing else is pending: a Stop followed at once by
+        // a fresh send leaves that send awaiting the same open with its echo
+        // pending, and its running state must not be clobbered.
+        const projected = this.project(this.snapshot);
+        const anotherPending = projected.transcript.some(
+          (t) => t.kind === "user" && t.pending === true,
+        );
+        this.commit(anotherPending ? projected : patch(projected, { run: "idle" }));
         return;
       }
       // The SDK takes either a string or a multimodal content array; images
@@ -308,7 +319,7 @@ export class ChatSession {
       // The closed screen gets no error row: the session is torn down and
       // commit() would only publish activity for a dead screen.
       if (this.closed) return;
-      this.markEcho(otid, { failed: true });
+      this.markEcho(otid, { failed: true, pending: false });
       this.commit(
         this.appendError(
           patch(this.project(this.snapshot), { run: "idle" }),

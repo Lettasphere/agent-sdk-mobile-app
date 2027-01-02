@@ -253,3 +253,85 @@ afterEach(() => {
   computersSpy.mockClear();
   sdkSpy.mockClear();
 });
+
+describe("delta gate on d4e9562: Stop-during-open follow-ups", () => {
+  const IMG = {
+    id: "att-1",
+    uri: "file:///img.png",
+    data: "aGk=",
+    mediaType: "image/png",
+    width: 1,
+    height: 1,
+  } as never;
+
+  test("Retry after a mid-open Stop re-sends the image with the text, not text only", async () => {
+    const s = openSession("conv-stop-image");
+    const sending = s.send("look at this", [IMG]);
+    await flush();
+    await s.abort();
+    release();
+    await sending;
+    await flush();
+
+    const user = s.current().transcript.find((item) => item.kind === "user");
+    expect(user && user.kind === "user" ? user.failed : undefined).toBe(true);
+    // A cancelled bubble is not an in-flight echo: it must not stay dimmed.
+    expect(user && user.kind === "user" ? user.pending : undefined).toBeUndefined();
+    if (user && user.kind === "user") await s.retrySend(user.id);
+    await flush();
+    release();
+    await flush();
+
+    expect(sent.length).toBe(1);
+    expect(sent[0]).toContain('"type":"image"');
+    expect(sent[0]).toContain("aGk=");
+    expect(sent[0]).toContain("look at this");
+    s.close();
+  });
+
+  test("Stop then an immediate second send: the cancelled branch does not clobber the new run to idle", async () => {
+    const s = openSession("conv-stop-then-send");
+    const first = s.send("cancelled");
+    await flush();
+    expect(listCalls).toBe(1);
+
+    // Stop lands while the open is still in flight...
+    await s.abort();
+    expect(s.current().run).toBe("idle");
+    // ...and the user sends again before the open gates release.
+    const second = s.send("second");
+    await flush();
+    expect(s.current().run).toBe("running");
+
+    release();
+    await Promise.all([first, second]);
+    await flush();
+
+    // The cancelled send's branch must leave the fresh send's running state.
+    expect(s.current().run).toBe("running");
+    expect(sent).toEqual(["s1:second"]);
+    const users = s.current().transcript.filter((item) => item.kind === "user");
+    const cancelled = users.find((u) => u.kind === "user" && u.text === "cancelled");
+    expect(cancelled && cancelled.kind === "user" ? cancelled.failed : undefined).toBe(true);
+    s.close();
+  });
+
+  test("the error path also clears pending so a failed bubble is not left dimmed", async () => {
+    failLookups = 1;
+    // No stored lease: the lookup failure throws and the echo is marked failed.
+    const s2 = ChatSession.open(
+      { profile: { ...(profile as object), computerSelector: { deviceId: DESKTOP.deviceId } }, secret: "k" } as never,
+      "conv-error-dim",
+      { selector: { deviceId: DESKTOP.deviceId } },
+    );
+    const sending = s2.send("will fail");
+    await flush();
+    release();
+    await sending;
+    await flush();
+    const user = s2.current().transcript.find((item) => item.kind === "user");
+    expect(user && user.kind === "user" ? user.failed : undefined).toBe(true);
+    expect(user && user.kind === "user" ? user.pending : undefined).toBeUndefined();
+    s2.close();
+  });
+});
