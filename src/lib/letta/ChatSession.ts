@@ -96,6 +96,13 @@ export class ChatSession {
   private envOverride: { selector: ComputerSelectorField | null | undefined } = { selector: undefined };
   /** Set when the stream errored terminally; reconnect() replaces the session. */
   private sessionDead = false;
+  /** The in-flight session open, shared by every concurrent caller
+   *  (single-flight): two callers must never open two sessions. */
+  private opening: Promise<LettaCodeSession> | null = null;
+  /** Bumped when Stop lands while a send is still waiting on the open — that
+   *  send must not reach the wire when the open completes. Generation counter
+   *  so a later, separate send is unaffected. */
+  private abortGeneration = 0;
   /**
    * Row identity, delta accumulation, replay suppression and backfill merging
    * all belong to the SDK's accumulator (letta-agent-sdk#274). What stays here
@@ -158,9 +165,26 @@ export class ChatSession {
     return chat;
   }
 
-  /** Create the SDK session on demand and start consuming its stream. */
-  private async ensureSession(): Promise<LettaCodeSession> {
-    if (this.session) return this.session;
+  /**
+   * The SDK session, opened on demand. Single-flight: concurrent callers share
+   * one open (two sends before the environment list resolves, a setModel or
+   * setPermissionMode beside a send) — one listComputers, one resumeSession,
+   * one consume() loop. A closed ChatSession never opens.
+   */
+  private ensureSession(): Promise<LettaCodeSession> {
+    if (this.session) return Promise.resolve(this.session);
+    if (this.opening) return this.opening;
+    const opening = this.openSession();
+    this.opening = opening;
+    const clear = () => {
+      if (this.opening === opening) this.opening = null;
+    };
+    void opening.then(clear, clear);
+    return opening;
+  }
+
+  private async openSession(): Promise<LettaCodeSession> {
+    if (this.closed) throw new Error("Chat session closed.");
     const client = sdkClient(this.conn);
     // Route to a computer when the conversation (or the profile) names one.
     // The old note here — that routing via resumeSession fails against
@@ -198,6 +222,10 @@ export class ChatSession {
         if (resolved.kind === "computer") computer = { connectionId: resolved.connectionId };
       }
     }
+    // close() may have landed while the environment list was in flight:
+    // opening now would leak a socket and let the awaiting send fire on a
+    // closed screen. Refuse instead — send() turns this into a failed echo.
+    if (this.closed) throw new Error("Chat session closed.");
     this.session = client.resumeSession(this.conversationId, {
       ...(computer ? { computer } : {}),
       // Tool approvals surface as an ApprovalRequest in the snapshot; the
@@ -247,10 +275,26 @@ export class ChatSession {
     // The turn starts when the user sends; loop_status and the device's own
     // status stay authoritative from here.
     if (this.snapshot.run === "idle") this.commit(patch(this.snapshot, { run: "running" }));
+    // Captured BEFORE the open is awaited: if Stop lands while the session is
+    // still opening (the environment-list round trip on a routed conversation),
+    // abort() bumps the generation and this send must not reach the wire when
+    // the open completes.
+    const abortGeneration = this.abortGeneration;
     try {
+      const session = await this.ensureSession();
+      if (this.closed) return;
+      if (this.abortGeneration !== abortGeneration) {
+        // Stopped mid-open: the UI already went idle and nothing ran on the
+        // computer. Show the bubble as not sent (tap to retry is honest and
+        // recoverable) rather than pretending it went out.
+        this.pendingAttachments.delete(otid);
+        this.markEcho(otid, { failed: true });
+        this.commit(patch(this.project(this.snapshot), { run: "idle" }));
+        return;
+      }
       // The SDK takes either a string or a multimodal content array; images
       // lead so the model reads them as context for the instruction.
-      await (await this.ensureSession()).send(
+      await session.send(
         attachments.length > 0
           ? [...toImageContent(attachments), ...(text ? [{ type: "text" as const, text }] : [])]
           : text,
@@ -261,6 +305,9 @@ export class ChatSession {
       // failed and surface the reason — never leave a silently-pending bubble.
       // Fully handled here (no re-throw): the failed bubble + error row ARE
       // the error report, and composer call sites fire-and-forget.
+      // The closed screen gets no error row: the session is torn down and
+      // commit() would only publish activity for a dead screen.
+      if (this.closed) return;
       this.markEcho(otid, { failed: true });
       this.commit(
         this.appendError(
@@ -598,6 +645,10 @@ export class ChatSession {
     // With no live session there is no server to confirm the abort, so
     // "aborting" could never retire — nothing runs client-side anyway.
     if (!this.session || this.sessionDead) {
+      // A send may be waiting on the session open (the environment-list round
+      // trip): Stop must reach it, or the message fires on a computer after
+      // the UI already said idle. Cancel every send still in that window.
+      this.abortGeneration++;
       this.commit(patch(this.snapshot, { run: "idle" }));
       return;
     }
@@ -627,6 +678,9 @@ export class ChatSession {
     }
     this.pendingStream = [];
     this.session?.close();
+    // An open still in flight must not outlive this instance: openSession()
+    // re-checks `closed` after its awaits (synchronously before resumeSession)
+    // and throws instead, so nothing is created, consumed or watched here.
     this.listeners.clear();
   }
 

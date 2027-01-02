@@ -396,18 +396,17 @@ export default function ChatScreen() {
     if (!activeProfile) return;
     setEnvError(null);
     envSheetRef.current?.present();
-    if (computers.length === 0 && activeProfile.type === "cloud") {
-      setEnvLoading(true);
-      try {
-        const secret = (await getSecret(activeProfile.id)) ?? "";
-        setComputers(await listComputers({ profile: activeProfile, secret }));
-      } catch {
-        setEnvError("Couldn't load environments.");
-      } finally {
-        setEnvLoading(false);
-      }
+    if (activeProfile.type !== "cloud") return;
+    setEnvLoading(true);
+    try {
+      const secret = (await getSecret(activeProfile.id)) ?? "";
+      setComputers(await listComputers({ profile: activeProfile, secret }));
+    } catch {
+      setEnvError("Couldn't load environments.");
+    } finally {
+      setEnvLoading(false);
     }
-  }, [activeProfile, computers.length]);
+  }, [activeProfile]);
 
   // Effective selector for THIS conversation: conversation override first,
   // then the profile default. Drives the chip label and the sheet's selected row.
@@ -427,8 +426,13 @@ export default function ChatScreen() {
               : "computer";
   const selectEnvironment = useCallback(
     async (connectionId: string | null, name: string | null, deviceId?: string, asDefault?: boolean) => {
-      if (!activeProfile) return false;
-      if (running) {
+      if (!activeProfile || !params.conversationId) return false;
+      // An env change restarts the session (envNonce) — a send in flight at
+      // that moment would be closed mid-run and its failure swallowed (the
+      // close clears the listeners the failure path commits to). Block the
+      // change while a run is active or stopping; the sheet stays open and
+      // shows this message (it defers its dismiss until we resolve).
+      if (running || aborting) {
         setEnvError("Wait for the current run to finish before changing the environment.");
         return false;
       }
@@ -449,12 +453,13 @@ export default function ChatScreen() {
           await saveProfile({ ...activeProfile, computerSelector: selector ?? undefined }, null);
           await refreshProfiles();
         } catch {
-          setEnvError("Couldn't save the default environment.");
+          setEnvError("Saved for this conversation, but couldn't update the default for new ones.");
+          return false;
         }
       }
       return true;
     },
-    [activeProfile, params.conversationId, running, refreshProfiles],
+    [activeProfile, params.conversationId, running, aborting, refreshProfiles],
   );
 
 

@@ -10,7 +10,7 @@ import { StyleSheet, View } from "react-native";
 
 import type { ComputerSummary } from "../../lib/letta/api";
 import { useTheme } from "../../theme/ThemeProvider";
-import { radius, space } from "../../theme/tokens";
+import { space } from "../../theme/tokens";
 import { Sheet } from "../ui/Sheet";
 import { Text } from "../ui/Text";
 import { Touchable } from "../ui/Touchable";

@@ -9,8 +9,8 @@
  * see letta-cloud#13382).
  */
 import { LettaAgentClient, createReactNativeWebSocketConstructor } from "@letta-ai/letta-agent-sdk/client";
-import type { Computer } from "@letta-ai/letta-agent-sdk/client";
 import type {
+  Computer,
   UpdateConversationOptions,
   LettaAgent,
   LettaCodeModelEntry,
@@ -236,13 +236,25 @@ function toComputerSummary(record: Computer): ComputerSummary {
   };
 }
 
-/** The account's computers with their current leases — what an environment selector resolves against. */
+/** The account's computers with their current leases — what an environment selector resolves against.
+ *  Pages through the whole listing (the SDK's `after` is the last record id), so an
+ *  account with more than one page of computers is not silently truncated. */
 export async function listComputers(conn: Connection, opts: { onlineOnly?: boolean } = {}): Promise<ComputerSummary[]> {
   if (conn.profile.type !== "cloud") return [];
-  const result = await sdkClient(conn).computers.list({
-    ...(opts.onlineOnly ? { onlineOnly: true } : {}),
-  });
-  return result.computers.map(toComputerSummary);
+  const client = sdkClient(conn);
+  const summary: ComputerSummary[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const result = await client.computers.list({
+      limit: 100,
+      ...(after ? { after } : {}),
+      ...(opts.onlineOnly ? { onlineOnly: true } : {}),
+    });
+    summary.push(...result.computers.map(toComputerSummary));
+    if (!result.hasNextPage || result.computers.length === 0) break;
+    after = result.computers[result.computers.length - 1]!.id;
+  }
+  return summary;
 }
 
 // ── Conversations ───────────────────────────────────────────────────────────
